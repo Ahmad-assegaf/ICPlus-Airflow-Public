@@ -16,7 +16,7 @@ with DAG(
     dag_id="sample_hello_daily",
     description="Example DAG that prints hello once a day.",
     start_date=datetime(2026, 1, 1, tzinfo=JAKARTA),
-    schedule="@daily",
+    schedule="*/5 * * * *",
     catchup=False,
     tags=["sample"],
 ):
