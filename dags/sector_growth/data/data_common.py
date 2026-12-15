@@ -3,13 +3,12 @@
 from __future__ import annotations
 import os
 import re
+import math
 import time
 import logging
 from datetime import datetime, date, timedelta
 from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
-
-import pandas as pd
 
 JAKARTA = ZoneInfo("Asia/Jakarta")
 LOG = logging.getLogger(__name__)
@@ -21,6 +20,16 @@ ID_TERMS = ("indonesia", "jakarta", "banten", "tangerang", "bsd", "karawang", "c
 FOREIGN_TITLE = ("korea selatan", "south korea", "finlandia", "finland", "amerika serikat", "amerika", "cina", "china", "singapura", "singapore")
 IRRELEVANT_TITLE = ("ihsg", "wall street", "saham", "indeks harga saham")
 TARGET_COLUMNS = ("title","published_date","summary","article_url","image_url","source","tag","sector","topic","relevance","relevance_score","technology","investment_value","investment_type","capacity","capacity_type","company","organization","project_location","insight_type","subtopic","content")
+
+
+def _is_missing(value):
+    return value is None or (isinstance(value, float) and math.isnan(value))
+
+
+def _today():
+    """Tanggal hari ini menurut WIB (container server biasanya UTC)."""
+    return datetime.now(JAKARTA).date()
+
 
 def clean(value):
     return re.sub(r"\s+", " ", str(value or "")).strip()
@@ -43,7 +52,8 @@ def parse_date(value):
 
 def is_current(value):
     d = parse_date(value)
-    return d is not None and date.today()-timedelta(days=365) <= d <= date.today()
+    today = _today()
+    return d is not None and today-timedelta(days=365) <= d <= today
 
 def session():
     import requests
@@ -139,7 +149,7 @@ def scrape_kompas():
             if not a: continue
             link=urljoin(base,a.get("href", "")); dt=text_from(card,["div.articlePost"])
             if not is_current(dt):
-                if parse_date(dt) and parse_date(dt)<date.today()-timedelta(days=365): older+=1
+                if parse_date(dt) and parse_date(dt)<_today()-timedelta(days=365): older+=1
                 continue
             if link in seen: continue
             seen.add(link)
@@ -172,7 +182,10 @@ def enrich(rows,source):
         link=row.get("article_url", "")
         if not link or link in seen or not is_current(row.get("published_date")): continue
         seen.add(link)
-        row=dict(row); row["sector"]="Data Center & Cloud"; row["published_date"]=parse_date(row["published_date"])
+        row=dict(row); row["sector"]="Data Center & Cloud"
+        # Simpan sebagai string ISO (YYYY-MM-DD) supaya aman diserialisasi ke XCom (JSON) di Airflow 3.
+        parsed_dt=parse_date(row["published_date"])
+        row["published_date"]=parsed_dt.isoformat() if parsed_dt else None
         row["content"]=clean(row.get("content")); row["summary"]=clean(row.get("summary"))
         text=" ".join((row.get("title", ""),row["summary"],row["content"]))
         if source=="ANTARA":
@@ -217,16 +230,33 @@ def enrich(rows,source):
             row["topic"]=kompas_determine_topic(row)
             row["insight_type"]=row["topic"]
         row["subtopic"]=subtopic_determine_subtopic(row)
+        # Buang field sementara supaya payload XCom lebih ringan.
+        row.pop("content_clean", None)
+        row.pop("analysis_text", None)
         enriched.append(row)
     return enriched
 
 def resolve_db_url():
-    from sqlalchemy.engine import URL
-    value=os.getenv("SECTOR_GROWTH_DB_URL")
-    if not value: raise RuntimeError("Environment variable SECTOR_GROWTH_DB_URL belum diatur")
-    value=value.strip()
-    if value.startswith("postgres://"): value="postgresql+psycopg2://"+value[len("postgres://"):]
-    elif value.startswith("postgresql://"): value="postgresql+psycopg2://"+value[len("postgresql://"):]
+    value = None
+    try:
+        from airflow.sdk import Variable
+        value = Variable.get("SECTOR_GROWTH_DB_URL", default=None)
+    except Exception:
+        value = None
+
+    if not value:
+        value = os.getenv("SECTOR_GROWTH_DB_URL")
+
+    if not value:
+        raise RuntimeError(
+            "Koneksi DB belum diatur! Set Airflow Variable atau env 'SECTOR_GROWTH_DB_URL'."
+        )
+
+    value = value.strip()
+    if value.startswith("postgres://"):
+        value = "postgresql+psycopg2://" + value[len("postgres://"):]
+    elif value.startswith("postgresql://"):
+        value = "postgresql+psycopg2://" + value[len("postgresql://"):]
     return value
 
 def load_rows(rows):
@@ -257,20 +287,24 @@ def load_rows(rows):
         raw.close(); engine.dispose()
     return len(vals)
 
-def update_status():
+def update_status(source="ANTARA"):
     from sqlalchemy import create_engine, text
-    engine=create_engine(resolve_db_url(),connect_args={"connect_timeout":20},pool_pre_ping=True)
+    engine = create_engine(resolve_db_url(), connect_args={"connect_timeout": 20}, pool_pre_ping=True)
     try:
         with engine.begin() as conn:
-            conn.execute(text("UPDATE public.arza_data_center_news SET pipeline_last_updated = NOW() WHERE article_url IS NOT NULL AND source = 'ANTARA'"))
-    finally: engine.dispose()
+            conn.execute(
+                text("UPDATE public.arza_data_center_news SET pipeline_last_updated = NOW() WHERE article_url IS NOT NULL AND source = :src"),
+                {"src": source},
+            )
+    finally:
+        engine.dispose()
 
 
 # Constants referenced by original Antara relevance function
 data_center_keywords=["data center","data centre","pusat data"]
 strong_topic_keywords=["data center","data centre","pusat data","data center indonesia","pusat data indonesia","infrastruktur data center","infrastruktur pusat data"]
 def antara_clean_text(text):
-    if pd.isna(text):
+    if _is_missing(text):
         return ''
     return str(text)
 
@@ -472,7 +506,7 @@ def antara_is_excluded_review(title):
     return any((keyword in title_lower for keyword in exclude_title_keywords))
 
 def katadata_clean_text(value):
-    if pd.isna(value):
+    if _is_missing(value):
         return ''
     return str(value).strip()
 
@@ -635,7 +669,7 @@ def kompas_determine_topic(row):
     return ''
 
 def subtopic_clean_text(value):
-    if pd.isna(value):
+    if _is_missing(value):
         return ''
     return re.sub('\\s+', ' ', str(value)).strip().lower()
 
@@ -676,5 +710,3 @@ def subtopic_determine_subtopic(row):
 
 # Exclusion keywords from extract_business_insight.py (original Antara pipeline).
 exclude_title_keywords = ["jampidsus mundur", "dampak fta"]
-
-
