@@ -34,6 +34,9 @@ INDO_MONTHS = {
     "september": 9, "oktober": 10, "november": 11, "desember": 12,
     "january": 1, "february": 2, "march": 3, "may": 5,
     "june": 6, "july": 7, "august": 8, "october": 10, "december": 12,
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4,
+    "jun": 6, "jul": 7, "agu": 8, "agt": 8, "ags": 8, "aug": 8,
+    "sep": 9, "sept": 9, "okt": 10, "oct": 10, "nov": 11, "des": 12, "dec": 12,
 }
 
 UPSERT_PENGUMUMAN_SQL = """
@@ -117,7 +120,9 @@ def parse_date_flexible(s: str | None) -> date | None:
     s = clean_str(s)
     if not s:
         return None
-    m = re.search(r"(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})", s)
+
+    # Format: "26 November 2026" atau "26 Nov 2026"
+    m = re.search(r"(\d{1,2})\s+([A-Za-z]+)\.?\s+(\d{4})", s)
     if m:
         month_num = INDO_MONTHS.get(m.group(2).lower())
         if month_num:
@@ -125,6 +130,17 @@ def parse_date_flexible(s: str | None) -> date | None:
                 return date(int(m.group(3)), month_num, int(m.group(1)))
             except ValueError:
                 pass
+
+    # Format US/SharePoint: "November 26, 2026" atau "Nov 26 2026"
+    m_mdy = re.search(r"([A-Za-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})", s)
+    if m_mdy:
+        month_num = INDO_MONTHS.get(m_mdy.group(1).lower())
+        if month_num:
+            try:
+                return date(int(m_mdy.group(3)), month_num, int(m_mdy.group(2)))
+            except ValueError:
+                pass
+
     for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%d-%m-%Y"):
         try:
             return datetime.strptime(s, fmt).date()
