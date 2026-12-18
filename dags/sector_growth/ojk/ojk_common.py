@@ -34,6 +34,9 @@ INDO_MONTHS = {
     "september": 9, "oktober": 10, "november": 11, "desember": 12,
     "january": 1, "february": 2, "march": 3, "may": 5,
     "june": 6, "july": 7, "august": 8, "october": 10, "december": 12,
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4,
+    "jun": 6, "jul": 7, "agu": 8, "agt": 8, "ags": 8, "aug": 8,
+    "sep": 9, "sept": 9, "okt": 10, "oct": 10, "nov": 11, "des": 12, "dec": 12,
 }
 
 UPSERT_PENGUMUMAN_SQL = """
@@ -117,7 +120,9 @@ def parse_date_flexible(s: str | None) -> date | None:
     s = clean_str(s)
     if not s:
         return None
-    m = re.search(r"(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})", s)
+
+    # Format: "26 November 2026" atau "26 Nov 2026"
+    m = re.search(r"(\d{1,2})\s+([A-Za-z]+)\.?\s+(\d{4})", s)
     if m:
         month_num = INDO_MONTHS.get(m.group(2).lower())
         if month_num:
@@ -125,6 +130,17 @@ def parse_date_flexible(s: str | None) -> date | None:
                 return date(int(m.group(3)), month_num, int(m.group(1)))
             except ValueError:
                 pass
+
+    # Format US/SharePoint: "November 26, 2026" atau "Nov 26 2026"
+    m_mdy = re.search(r"([A-Za-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})", s)
+    if m_mdy:
+        month_num = INDO_MONTHS.get(m_mdy.group(1).lower())
+        if month_num:
+            try:
+                return date(int(m_mdy.group(3)), month_num, int(m_mdy.group(2)))
+            except ValueError:
+                pass
+
     for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%d-%m-%Y"):
         try:
             return datetime.strptime(s, fmt).date()
@@ -267,10 +283,15 @@ class _OjkDetailParser(HTMLParser):
         self.all_attachments: list[str] = []
         self.main_paragraphs: list[str] = []
         self.all_paragraphs: list[str] = []
+        self.main_rich_blocks: list[str] = []
+        self.all_rich_blocks: list[str] = []
 
         self._in_p = False
         self._p_in_main = False
         self._p_buf: list[str] = []
+        self._rich_depth = 0
+        self._rich_in_main = False
+        self._rich_buf: list[str] = []
         self._skip_a_text = False
         self._in_script_style = 0
 
@@ -292,6 +313,17 @@ class _OjkDetailParser(HTMLParser):
                 self._main_start_depth = self._depth
 
         in_main = self._main_start_depth is not None and self._depth >= self._main_start_depth
+
+        if tag == "div" and self._rich_depth == 0 and not is_void:
+            classes = attr_map.get("class", "").split()
+            elem_id = attr_map.get("id", "").lower()
+            if "ms-rtestate-field" in classes or "richhtmlfield" in elem_id:
+                self._rich_depth = self._depth
+                self._rich_in_main = in_main
+                self._rich_buf = []
+
+        if self._rich_depth > 0 and tag in ("br", "p", "div", "li"):
+            self._rich_buf.append(" ")
 
         if self._date_depth == 0:
             cls = attr_map.get("class", "")
@@ -328,6 +360,8 @@ class _OjkDetailParser(HTMLParser):
             self._cur_date_buf.append(data)
         if self._in_p and not self._skip_a_text:
             self._p_buf.append(data)
+        if self._rich_depth > 0 and not self._skip_a_text:
+            self._rich_buf.append(data)
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
@@ -347,6 +381,18 @@ class _OjkDetailParser(HTMLParser):
                     self.main_paragraphs.append(txt)
             self._in_p = False
 
+        if self._rich_depth > 0 and tag in ("p", "div", "li"):
+            self._rich_buf.append(" ")
+
+        if self._rich_depth > 0 and self._depth == self._rich_depth:
+            txt = clean_text("".join(self._rich_buf))
+            if txt:
+                self.all_rich_blocks.append(txt)
+                if self._rich_in_main:
+                    self.main_rich_blocks.append(txt)
+            self._rich_depth = 0
+            self._rich_buf = []
+
         if self._date_depth > 0 and self._depth == self._date_depth:
             cand = clean_text("".join(self._cur_date_buf))
             if cand:
@@ -357,6 +403,17 @@ class _OjkDetailParser(HTMLParser):
             self._main_start_depth = None
 
         self._depth = max(0, self._depth - 1)
+
+    def close(self) -> None:
+        super().close()
+        if self._rich_depth > 0 and self._rich_buf:
+            txt = clean_text("".join(self._rich_buf))
+            if txt:
+                self.all_rich_blocks.append(txt)
+                if self._rich_in_main:
+                    self.main_rich_blocks.append(txt)
+            self._rich_depth = 0
+            self._rich_buf = []
 
 
 # ---------------------------------------------------------------------------
@@ -472,6 +529,7 @@ def _extract_detail(url_detail: str, session) -> tuple[str, str, str] | None:
 
         parser = _OjkDetailParser()
         parser.feed(resp.text)
+        parser.close()
 
         tanggal_rilis = parser.date_candidates[0] if parser.date_candidates else ""
         main_text = " ".join(parser.main_text_parts if parser._found_main else parser.all_text_parts)
@@ -497,6 +555,15 @@ def _extract_detail(url_detail: str, session) -> tuple[str, str, str] | None:
         teks_valid = [
             p for p in paragraphs if len(p) > 30 and not any(s in p for s in teks_sampah)
         ]
+        if not teks_valid:
+            rich_blocks = (
+                parser.main_rich_blocks
+                if (parser._found_main and parser.main_rich_blocks)
+                else parser.all_rich_blocks
+            )
+            teks_valid = [
+                b for b in rich_blocks if len(b) > 30 and not any(s in b for s in teks_sampah)
+            ]
         return tanggal_rilis, clean_text(" ".join(teks_valid)), ", ".join(attachments)
     except Exception as exc:
         print(f"[WARN] Gagal mengambil detail {url_detail}: {exc}")
