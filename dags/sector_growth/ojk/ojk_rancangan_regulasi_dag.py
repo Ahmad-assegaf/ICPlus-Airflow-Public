@@ -22,7 +22,7 @@ with DAG(
     dag_id="sector_growth_ojk_rancangan_regulasi",
     description="Scrape in-memory OJK Rancangan Regulasi lalu UPSERT ke public.ojk_rancangan_regulasi.",
     start_date=datetime(2026, 1, 1, tzinfo=JAKARTA),
-    schedule="15 7 * * *",  # Setiap hari jam 07:15 WIB
+    schedule="15 23 * * 0",  # Setiap Minggu jam 23:15 WIB
     catchup=False,
     max_active_runs=1,
     default_args={
