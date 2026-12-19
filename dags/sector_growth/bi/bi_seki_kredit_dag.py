@@ -19,7 +19,7 @@ with DAG(
     dag_id="sector_growth_bi_seki_kredit",
     description="Unduh ZIP SEKI BI terbaru, parse Tabel I.4 in-memory, lalu UPSERT ke public.seki_kredit_sektor.",
     start_date=datetime(2026, 1, 1, tzinfo=JAKARTA),
-    schedule="45 23 * * 0",  # Setiap Minggu jam 23:45 WIB
+    schedule="45 23 25 * *",  # Setiap tanggal 25 jam 23:45 WIB (bulanan)
     catchup=False,
     max_active_runs=1,
     default_args={
