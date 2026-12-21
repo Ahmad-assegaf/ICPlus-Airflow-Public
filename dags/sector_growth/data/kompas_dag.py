@@ -7,6 +7,9 @@ from sector_growth.data.data_common import (
     JAKARTA, enrich, load_rows, scrape_kompas, update_status,
 )
 
+# Harus sama persis dengan nilai kolom `source` di public.arza_data_center_news.
+SOURCE = "KOMPAS"
+
 with DAG(
     dag_id="data_center_kompas",
     description="Scraping, enrichment, klasifikasi subtopik, dan UPSERT berita Kompas ke Neon DB.",
@@ -25,7 +28,7 @@ with DAG(
 
     @task
     def enrich_kompas_articles(rows: list[dict]) -> list[dict]:
-        enriched_rows = enrich(rows, "KOMPAS")
+        enriched_rows = enrich(rows, SOURCE)
         print(f"[Kompas] Artikel setelah enrichment: {len(enriched_rows)}")
         return enriched_rows
 
@@ -37,7 +40,8 @@ with DAG(
 
     @task
     def update_kompas_pipeline_status(total_loaded: int) -> int:
-        update_status()
+        # Hanya baris milik sumber ini yang di-update pipeline_last_updated-nya.
+        update_status(SOURCE)
         print(f"[Kompas] Pipeline selesai. Total diproses: {total_loaded}")
         return total_loaded
 

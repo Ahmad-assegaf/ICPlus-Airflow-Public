@@ -287,7 +287,12 @@ def load_rows(rows):
         raw.close(); engine.dispose()
     return len(vals)
 
-def update_status(source="ANTARA"):
+def update_status(source):
+    """
+    Perbarui pipeline_last_updated untuk SATU sumber saja.
+    `source` wajib diisi dan harus sama dengan kolom source di tabel:
+    "ANTARA", "Katadata", atau "KOMPAS".
+    """
     from sqlalchemy import create_engine, text
     engine = create_engine(resolve_db_url(), connect_args={"connect_timeout": 20}, pool_pre_ping=True)
     try:

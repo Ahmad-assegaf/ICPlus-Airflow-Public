@@ -1,0 +1,336 @@
+"""Helper pipeline BPS Ekspor-Impor (bulanan nasional & HS 2 digit); dipakai bps_dag.
+
+Alur 100% in-memory (tanpa pandas, tanpa CSV):
+    BPS WebAPI dataexim -> agregasi bulanan & HS2 -> UPSERT ke Neon
+    (public.arza_bps_exim_monthly dan public.arza_bps_exim_hs2).
+
+Hasilnya sama dengan pipeline lokal:
+    scraping/bps_exim (CSV) + pipelines/.../ingest_bps_exim.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+JAKARTA = ZoneInfo("Asia/Jakarta")
+
+BASE_URL = "https://webapi.bps.go.id/v1/api/dataexim"
+HEADERS = {"User-Agent": "Mozilla/5.0"}
+HS_CODES = [f"{i:02d}" for i in range(1, 100)]
+SOURCES = {1: "EKSPOR", 2: "IMPOR"}
+MONTH_NAMES = {
+    1: "Januari", 2: "Februari", 3: "Maret", 4: "April", 5: "Mei", 6: "Juni",
+    7: "Juli", 8: "Agustus", 9: "September", 10: "Oktober", 11: "November", 12: "Desember",
+}
+# Nama file asal tetap diisi agar kolom source_file konsisten dengan hasil ingest lokal.
+MONTHLY_SOURCE_FILE = "bps_ekspor_impor_bulanan.csv"
+HS2_SOURCE_FILE = "bps_ekspor_impor_hs2_bulanan_terbaru.csv"
+
+MONTHLY_SQL = """
+INSERT INTO public.arza_bps_exim_monthly (
+    tahun, bulan, nilai_ekspor_usd, berat_ekspor_kg,
+    nilai_impor_usd, berat_impor_kg, source_file, raw_data, created_at
+) VALUES (
+    %(tahun)s, %(bulan)s, %(nilai_ekspor_usd)s, %(berat_ekspor_kg)s,
+    %(nilai_impor_usd)s, %(berat_impor_kg)s, %(source_file)s, %(raw_data)s, %(created_at)s
+)
+ON CONFLICT (tahun, bulan) DO UPDATE SET
+    nilai_ekspor_usd = EXCLUDED.nilai_ekspor_usd,
+    berat_ekspor_kg = EXCLUDED.berat_ekspor_kg,
+    nilai_impor_usd = EXCLUDED.nilai_impor_usd,
+    berat_impor_kg = EXCLUDED.berat_impor_kg,
+    source_file = EXCLUDED.source_file,
+    raw_data = EXCLUDED.raw_data
+"""
+
+HS2_SQL = """
+INSERT INTO public.arza_bps_exim_hs2 (
+    tahun, bulan, kode_hs, deskripsi_hs, nilai_ekspor_usd,
+    berat_ekspor_kg, nilai_impor_usd, berat_impor_kg,
+    source_file, raw_data, created_at
+) VALUES (
+    %(tahun)s, %(bulan)s, %(kode_hs)s, %(deskripsi_hs)s, %(nilai_ekspor_usd)s,
+    %(berat_ekspor_kg)s, %(nilai_impor_usd)s, %(berat_impor_kg)s,
+    %(source_file)s, %(raw_data)s, %(created_at)s
+)
+ON CONFLICT (tahun, bulan, kode_hs) DO UPDATE SET
+    deskripsi_hs = EXCLUDED.deskripsi_hs,
+    nilai_ekspor_usd = EXCLUDED.nilai_ekspor_usd,
+    berat_ekspor_kg = EXCLUDED.berat_ekspor_kg,
+    nilai_impor_usd = EXCLUDED.nilai_impor_usd,
+    berat_impor_kg = EXCLUDED.berat_impor_kg,
+    source_file = EXCLUDED.source_file,
+    raw_data = EXCLUDED.raw_data
+"""
+
+
+# ---------------------------------------------------------------------------
+# Konfigurasi (API key & koneksi DB dari Airflow Variable / env)
+# ---------------------------------------------------------------------------
+def _setting(name: str) -> str:
+    value = None
+    try:
+        from airflow.sdk import Variable
+
+        value = Variable.get(name, default=None)
+    except Exception:
+        value = None
+    return (value or os.getenv(name) or "").strip()
+
+
+def resolve_api_key() -> str:
+    value = _setting("BPS_API_KEY")
+    if not value:
+        raise RuntimeError("API key BPS belum diatur! Set Airflow Variable atau env 'BPS_API_KEY'.")
+    return value
+
+
+def resolve_db_url() -> str:
+    value = _setting("SECTOR_GROWTH_DB_URL")
+    if not value:
+        raise RuntimeError("Koneksi DB belum diatur! Set Airflow Variable atau env 'SECTOR_GROWTH_DB_URL'.")
+    for prefix in ("postgres://", "postgresql://"):
+        if value.startswith(prefix):
+            return "postgresql+psycopg2://" + value[len(prefix):]
+    return value
+
+
+def get_neon_engine(max_retries: int = 5):
+    from sqlalchemy import create_engine, text
+
+    engine = create_engine(resolve_db_url(), connect_args={"connect_timeout": 20}, pool_pre_ping=True)
+    for attempt in range(1, max_retries + 1):
+        try:
+            print(f"Mencoba koneksi ke Neon DB ({attempt}/{max_retries})...")
+            with engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            print("Koneksi Neon berhasil!")
+            return engine
+        except Exception as exc:
+            print(f"Koneksi gagal: {exc}")
+            if attempt == max_retries:
+                engine.dispose()
+                raise
+            time.sleep(10 * attempt)
+
+
+# ---------------------------------------------------------------------------
+# Ambil data dari BPS WebAPI
+# ---------------------------------------------------------------------------
+def fetch_exim(sess, api_key: str, source: int, hs_code: str, year: int) -> list[dict]:
+    url = f"{BASE_URL}/sumber/{source}/kodehs/{hs_code}/jenishs/1/tahun/{year}/periode/1/key/{api_key}/"
+    for attempt in range(3):
+        try:
+            response = sess.get(url, timeout=60)
+            response.raise_for_status()
+            result = response.json()
+            if result.get("status") != "OK":
+                raise RuntimeError(f"API BPS error: {result}")
+            if result.get("data-availability") != "available":
+                return []
+            return result.get("data", [])
+        except Exception as error:
+            if attempt == 2:
+                # Pesan error requests memuat URL lengkap; sembunyikan API key dari log.
+                message = str(error).replace(api_key, "***")
+                raise RuntimeError(f"Gagal mengambil tahun {year}, HS {hs_code}, sumber {source}: {message}") from None
+            time.sleep(3 * (attempt + 1))
+    return []
+
+
+def normalize_records(records: list[dict], source: int, hs_code: str, year: int) -> list[dict]:
+    normalized = []
+    for row in records:
+        match = re.search(r"\[(\d{1,2})\]", str(row.get("bulan", "")))
+        if not match or not 1 <= int(match.group(1)) <= 12:
+            continue
+        normalized.append({
+            "year": year,
+            "month": int(match.group(1)),
+            "hs_code": hs_code,
+            "hs_description": row.get("kodehs", ""),
+            "value": float(row.get("value") or 0),
+            "netweight": float(row.get("netweight") or 0),
+            "source": source,
+        })
+    return normalized
+
+
+def collect_year(sess, api_key: str, year: int) -> list[dict]:
+    records = []
+    total = len(HS_CODES) * len(SOURCES)
+    counter = 0
+    for hs_code in HS_CODES:
+        for source, source_name in SOURCES.items():
+            counter += 1
+            print(f"[{counter}/{total}] {source_name} HS {hs_code} - {year}")
+            records.extend(normalize_records(fetch_exim(sess, api_key, source, hs_code, year), source, hs_code, year))
+            time.sleep(1)  # jeda agar tidak membebani API BPS
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Agregasi (pengganti groupby + merge pandas)
+# ---------------------------------------------------------------------------
+class _Sum:
+    """Penjumlahan Kahan, sama seperti groupby().sum() pandas, agar angkanya identik."""
+
+    __slots__ = ("total", "comp")
+
+    def __init__(self):
+        self.total = 0.0
+        self.comp = 0.0
+
+    def add(self, value: float):
+        y = value - self.comp
+        t = self.total + y
+        self.comp = t - self.total - y
+        self.total = t
+
+
+def _aggregate(records: list[dict], key_fn) -> dict:
+    """{key: {source: (value_sum, netweight_sum)}} dengan urutan kemunculan dipertahankan."""
+    sums: dict = {}
+    for rec in records:
+        by_source = sums.setdefault(key_fn(rec), {})
+        value_sum, weight_sum = by_source.setdefault(rec["source"], (_Sum(), _Sum()))
+        value_sum.add(rec["value"])
+        weight_sum.add(rec["netweight"])
+    return {
+        key: {src: (v.total, w.total) for src, (v, w) in by_source.items()}
+        for key, by_source in sums.items()
+    }
+
+
+def _values(by_source: dict) -> dict:
+    export = by_source.get(1, (0.0, 0.0))
+    import_ = by_source.get(2, (0.0, 0.0))
+    return {
+        "Nilai Ekspor (USD)": float(export[0]),
+        "Berat Ekspor (Kg)": float(export[1]),
+        "Nilai Impor (USD)": float(import_[0]),
+        "Berat Impor (Kg)": float(import_[1]),
+    }
+
+
+def _parse_hs(value: str) -> tuple[str, str | None]:
+    match = re.match(r"^\s*\[?(\d{2})\]?\s*[-–:]?\s*(.*?)\s*$", value)
+    if not match:
+        raise ValueError(f"Format kode HS tidak dikenali: {value!r}")
+    return match.group(1), (match.group(2).strip() or None)
+
+
+def _db_row(raw: dict) -> dict:
+    return {
+        "tahun": int(raw["Tahun"]),
+        "bulan": next(num for num, name in MONTH_NAMES.items() if name == raw["Bulan"]),
+        "nilai_ekspor_usd": raw["Nilai Ekspor (USD)"],
+        "berat_ekspor_kg": raw["Berat Ekspor (Kg)"],
+        "nilai_impor_usd": raw["Nilai Impor (USD)"],
+        "berat_impor_kg": raw["Berat Impor (Kg)"],
+        # raw_data = satu baris "CSV" seperti yang dulu disimpan oleh ingest lokal.
+        "raw_data": raw,
+    }
+
+
+def build_monthly_rows(records: list[dict]) -> list[dict]:
+    """Total ekspor-impor nasional per bulan (setara bps_ekspor_impor_bulanan.csv)."""
+    grouped = _aggregate(records, lambda r: (r["year"], r["month"]))
+    rows = []
+    for (year, month), by_source in sorted(grouped.items()):
+        raw = {"Tahun": year, "Bulan": MONTH_NAMES[month], **_values(by_source)}
+        rows.append(_db_row(raw))
+    return rows
+
+
+def build_hs2_rows(records: list[dict]) -> list[dict]:
+    """Ekspor-impor per HS 2 digit untuk bulan terbaru (setara bps_ekspor_impor_hs2_bulanan_terbaru.csv)."""
+    if not records:
+        return []
+    latest_year, latest_month = max((r["year"], r["month"]) for r in records)
+    latest = [r for r in records if (r["year"], r["month"]) == (latest_year, latest_month)]
+    grouped = _aggregate(latest, lambda r: (r["hs_code"], r["hs_description"] or f"[{r['hs_code']}]"))
+
+    by_kode: dict = {}
+    for (_, description), by_source in sorted(grouped.items(), key=lambda item: item[0][1]):
+        raw = {"Tahun": latest_year, "Bulan": MONTH_NAMES[latest_month],
+               "Kode HS dan Deskripsi": description, **_values(by_source)}
+        kode, deskripsi = _parse_hs(description)
+        by_kode[kode] = {**_db_row(raw), "kode_hs": kode, "deskripsi_hs": deskripsi}
+    return list(by_kode.values())
+
+
+# ---------------------------------------------------------------------------
+# Task 1: ambil + agregasi (hasil kecil, aman untuk XCom)
+# ---------------------------------------------------------------------------
+def fetch_bps_exim(max_years_back: int = 2) -> dict:
+    """Ambil data tahun berjalan; bila belum tersedia, mundur maksimal 2 tahun."""
+    import requests
+
+    api_key = resolve_api_key()
+    sess = requests.Session()
+    sess.headers.update(HEADERS)
+
+    current_year = datetime.now(JAKARTA).year
+    records: list[dict] = []
+    for year in range(current_year, current_year - max_years_back - 1, -1):
+        print(f"Mencoba mengambil data tahun {year}...")
+        records = collect_year(sess, api_key, year)
+        if records:
+            print(f"Data tahun {year} berhasil ditemukan. Total record API: {len(records)}")
+            break
+        print(f"Data tahun {year} belum tersedia.")
+    if not records:
+        raise ValueError(f"Data BPS tidak ditemukan dalam {max_years_back + 1} tahun terakhir.")
+
+    monthly = build_monthly_rows(records)
+    hs2 = build_hs2_rows(records)
+    if hs2:
+        print(f"Periode HS2 terbaru: {MONTH_NAMES[hs2[0]['bulan']]} {hs2[0]['tahun']} ({len(hs2)} kode HS)")
+    return {"monthly": monthly, "hs2": hs2}
+
+
+# ---------------------------------------------------------------------------
+# Task 2: UPSERT ke Neon (satu transaksi)
+# ---------------------------------------------------------------------------
+def load_bps_exim(data: dict) -> dict:
+    from psycopg2.extras import Json, execute_batch
+
+    def dumps(obj):
+        return json.dumps(obj, ensure_ascii=False, default=str)
+
+    now = datetime.now(timezone.utc)
+    monthly = [
+        {**row, "source_file": MONTHLY_SOURCE_FILE, "raw_data": Json(row["raw_data"], dumps=dumps), "created_at": now}
+        for row in data.get("monthly", [])
+    ]
+    hs2 = [
+        {**row, "source_file": HS2_SOURCE_FILE, "raw_data": Json(row["raw_data"], dumps=dumps), "created_at": now}
+        for row in data.get("hs2", [])
+    ]
+    if not monthly and not hs2:
+        raise ValueError("Tidak ada data BPS untuk dimuat.")
+
+    engine = get_neon_engine()
+    raw = engine.raw_connection()
+    try:
+        with raw.cursor() as cur:
+            if monthly:
+                execute_batch(cur, MONTHLY_SQL, monthly, page_size=100)
+            if hs2:
+                execute_batch(cur, HS2_SQL, hs2, page_size=100)
+        raw.commit()
+    except Exception:
+        raw.rollback()
+        raise
+    finally:
+        raw.close()
+        engine.dispose()
+
+    print(f"Total BPS: monthly={len(monthly)}; HS2={len(hs2)} UPSERT.")
+    return {"monthly": len(monthly), "hs2": len(hs2)}

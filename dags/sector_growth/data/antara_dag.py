@@ -7,6 +7,9 @@ from sector_growth.data.data_common import (
     JAKARTA, enrich, load_rows, scrape_antara, update_status,
 )
 
+# Harus sama persis dengan nilai kolom `source` di public.arza_data_center_news.
+SOURCE = "ANTARA"
+
 with DAG(
     dag_id="data_center_antara",
     description="Scraping, enrichment, klasifikasi subtopik, dan UPSERT berita Antara ke Neon DB.",
@@ -25,7 +28,7 @@ with DAG(
 
     @task
     def enrich_antara_articles(rows: list[dict]) -> list[dict]:
-        enriched_rows = enrich(rows, "ANTARA")
+        enriched_rows = enrich(rows, SOURCE)
         print(f"[Antara] Artikel setelah enrichment: {len(enriched_rows)}")
         return enriched_rows
 
@@ -37,7 +40,8 @@ with DAG(
 
     @task
     def update_antara_pipeline_status(total_loaded: int) -> int:
-        update_status()
+        # Hanya baris milik sumber ini yang di-update pipeline_last_updated-nya.
+        update_status(SOURCE)
         print(f"[Antara] Pipeline selesai. Total diproses: {total_loaded}")
         return total_loaded
 
