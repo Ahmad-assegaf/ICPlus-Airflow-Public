@@ -10,6 +10,7 @@ from sector_growth.ojk.ojk_common import (
     JAKARTA,
     UPSERT_PENGUMUMAN_SQL,
     URL_PENGUMUMAN,
+    backfill_null_dates_pengumuman,
     clean_str,
     get_existing_links,
     get_neon_engine,
@@ -22,7 +23,7 @@ with DAG(
     dag_id="sector_growth_ojk_pengumuman",
     description="Scrape in-memory OJK Pengumuman lalu UPSERT ke public.ojk_pengumuman.",
     start_date=datetime(2026, 1, 1, tzinfo=JAKARTA),
-    schedule="0 7 * * *",  # Setiap hari jam 07:00 WIB
+    schedule="0 23 * * 0",  # Setiap Minggu jam 23:00 WIB
     catchup=False,
     max_active_runs=1,
     default_args={
@@ -39,11 +40,21 @@ with DAG(
         try:
             existing = get_existing_links(engine, "ojk_pengumuman")
             print(f"Existing ojk_pengumuman di Neon DB: {len(existing)} link")
-            rows = scrape_ojk_category(
+            new_rows = scrape_ojk_category(
                 URL_PENGUMUMAN, "Pengumuman", existing_links=existing, max_pages=5
             )
-            if not rows:
-                print("OJK Pengumuman: Tidak ada dokumen baru.")
+            backfill_rows = backfill_null_dates_pengumuman(engine, limit=20)
+
+            seen_links: set[str] = set()
+            merged_rows: list[dict] = []
+            for r in new_rows + backfill_rows:
+                link = clean_str(r.get("link"))
+                if link and link not in seen_links:
+                    seen_links.add(link)
+                    merged_rows.append(r)
+
+            if not merged_rows:
+                print("OJK Pengumuman: Tidak ada dokumen baru maupun backfill.")
                 return 0
 
             now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -56,7 +67,7 @@ with DAG(
                     "link_lampiran": clean_str(r.get("link_dokumen_lampiran")),
                     "created_at": now,
                 }
-                for r in rows
+                for r in merged_rows
                 if clean_str(r.get("link"))
             ]
             processed = upsert_batch(engine, UPSERT_PENGUMUMAN_SQL, records)

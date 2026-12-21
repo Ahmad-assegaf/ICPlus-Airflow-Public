@@ -39,6 +39,8 @@ INDO_MONTHS = {
     "sep": 9, "sept": 9, "okt": 10, "oct": 10, "nov": 11, "des": 12, "dec": 12,
 }
 
+MONTH_NAME_PATTERN = "|".join(sorted(INDO_MONTHS.keys(), key=len, reverse=True))
+
 UPSERT_PENGUMUMAN_SQL = """
     INSERT INTO public.ojk_pengumuman (
         tanggal_rilis,
@@ -57,10 +59,10 @@ UPSERT_PENGUMUMAN_SQL = """
     )
     ON CONFLICT (link_halaman)
     DO UPDATE SET
-        tanggal_rilis = EXCLUDED.tanggal_rilis,
+        tanggal_rilis = COALESCE(EXCLUDED.tanggal_rilis, public.ojk_pengumuman.tanggal_rilis),
         judul = EXCLUDED.judul,
-        isi_teks = EXCLUDED.isi_teks,
-        link_lampiran = EXCLUDED.link_lampiran,
+        isi_teks = COALESCE(NULLIF(EXCLUDED.isi_teks, ''), public.ojk_pengumuman.isi_teks),
+        link_lampiran = COALESCE(NULLIF(EXCLUDED.link_lampiran, ''), public.ojk_pengumuman.link_lampiran),
         created_at = EXCLUDED.created_at
 """
 
@@ -84,11 +86,11 @@ UPSERT_REGULASI_SQL = """
     )
     ON CONFLICT (link_halaman)
     DO UPDATE SET
-        satker = EXCLUDED.satker,
-        tanggal_rilis = EXCLUDED.tanggal_rilis,
+        satker = COALESCE(NULLIF(EXCLUDED.satker, ''), public.ojk_rancangan_regulasi.satker),
+        tanggal_rilis = COALESCE(EXCLUDED.tanggal_rilis, public.ojk_rancangan_regulasi.tanggal_rilis),
         judul = EXCLUDED.judul,
-        isi_teks = EXCLUDED.isi_teks,
-        link_lampiran = EXCLUDED.link_lampiran,
+        isi_teks = COALESCE(NULLIF(EXCLUDED.isi_teks, ''), public.ojk_rancangan_regulasi.isi_teks),
+        link_lampiran = COALESCE(NULLIF(EXCLUDED.link_lampiran, ''), public.ojk_rancangan_regulasi.link_lampiran),
         created_at = EXCLUDED.created_at
 """
 
@@ -122,7 +124,7 @@ def parse_date_flexible(s: str | None) -> date | None:
         return None
 
     # Format: "26 November 2026" atau "26 Nov 2026"
-    m = re.search(r"(\d{1,2})\s+([A-Za-z]+)\.?\s+(\d{4})", s)
+    m = re.search(rf"\b(\d{{1,2}})\s+({MONTH_NAME_PATTERN})\.?\s+(\d{{4}})\b", s, flags=re.IGNORECASE)
     if m:
         month_num = INDO_MONTHS.get(m.group(2).lower())
         if month_num:
@@ -132,7 +134,7 @@ def parse_date_flexible(s: str | None) -> date | None:
                 pass
 
     # Format US/SharePoint: "November 26, 2026" atau "Nov 26 2026"
-    m_mdy = re.search(r"([A-Za-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})", s)
+    m_mdy = re.search(rf"\b({MONTH_NAME_PATTERN})\.?\s+(\d{{1,2}}),?\s+(\d{{4}})\b", s, flags=re.IGNORECASE)
     if m_mdy:
         month_num = INDO_MONTHS.get(m_mdy.group(1).lower())
         if month_num:
@@ -141,11 +143,35 @@ def parse_date_flexible(s: str | None) -> date | None:
             except ValueError:
                 pass
 
+    # Format ISO yang terselip di teks / meta tag: "2026-12-18" atau "2026-12-18T00:00:00Z"
+    m_iso = re.search(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", s)
+    if m_iso:
+        try:
+            return date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+        except ValueError:
+            pass
+
     for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%d-%m-%Y"):
         try:
             return datetime.strptime(s, fmt).date()
         except ValueError:
             continue
+
+    # Format angka dd/mm/yyyy atau dd-mm-yyyy yang terselip dalam kalimat
+    m_num = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b", s)
+    if m_num:
+        p1, p2, yr = int(m_num.group(1)), int(m_num.group(2)), int(m_num.group(3))
+        if p1 > 12:
+            day_v, mon_v = p1, p2
+        elif p2 > 12:
+            mon_v, day_v = p1, p2
+        else:
+            day_v, mon_v = p1, p2
+        try:
+            return date(yr, mon_v, day_v)
+        except ValueError:
+            pass
+
     return None
 
 
@@ -161,17 +187,35 @@ def parse_regulasi_satker_date(val: str | None) -> tuple[str | None, date | None
         try:
             return satker, datetime.strptime(date_str, "%m/%d/%Y").date()
         except ValueError:
-            return satker, None
+            try:
+                return satker, datetime.strptime(date_str, "%d/%m/%Y").date()
+            except ValueError:
+                return satker, None
 
-    month_pattern = "|".join(INDO_MONTHS.keys())
     match_text = re.search(
-        rf"(\d{{1,2}}\s+(?:{month_pattern})\s+\d{{4}})$", s, flags=re.IGNORECASE
+        rf"(\d{{1,2}}\s+(?:{MONTH_NAME_PATTERN})\.?\s+\d{{4}})$", s, flags=re.IGNORECASE
     )
     if match_text:
         satker = s[: match_text.start()].strip() or None
         return satker, parse_date_flexible(match_text.group(1))
 
     return None, parse_date_flexible(s)
+
+
+def _find_date_in_text(teks: str) -> str:
+    if not teks:
+        return ""
+    patterns = [
+        rf"\b(\d{{1,2}}\s+(?:{MONTH_NAME_PATTERN})\.?\s+\d{{4}})\b",
+        rf"\b((?:{MONTH_NAME_PATTERN})\.?\s+\d{{1,2}},?\s+\d{{4}})\b",
+        r"\b(\d{4}-\d{1,2}-\d{1,2})\b",
+        r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{4})\b",
+    ]
+    for pat in patterns:
+        match = re.search(pat, teks, re.IGNORECASE)
+        if match and parse_date_flexible(match.group(1)) is not None:
+            return match.group(1)
+    return ""
 
 
 class _OjkListParser(HTMLParser):
@@ -267,9 +311,20 @@ class _OjkDetailParser(HTMLParser):
         "input", "link", "meta", "param", "source", "track", "wbr",
     }
 
+    META_DATE_KEYS = {
+        "article:published_time",
+        "og:updated_time",
+        "publishdate",
+        "pubdate",
+        "date",
+        "dcterms.date",
+        "dc.date",
+    }
+
     def __init__(self) -> None:
         super().__init__()
         self.date_candidates: list[str] = []
+        self.meta_dates: list[str] = []
         self._date_depth = 0
         self._cur_date_buf: list[str] = []
 
@@ -306,6 +361,13 @@ class _OjkDetailParser(HTMLParser):
             self._in_script_style += 1
             return
 
+        if tag == "meta":
+            meta_key = (attr_map.get("property") or attr_map.get("name") or "").strip().lower()
+            meta_val = clean_text(attr_map.get("content"))
+            if meta_key in self.META_DATE_KEYS and meta_val:
+                self.meta_dates.append(meta_val)
+            return
+
         if tag == "div" and not self._found_main:
             classes = attr_map.get("class", "").split()
             if "content" in classes or attr_map.get("id") == "ctl00_PlaceHolderMain":
@@ -327,7 +389,11 @@ class _OjkDetailParser(HTMLParser):
 
         if self._date_depth == 0:
             cls = attr_map.get("class", "")
-            if tag == "time" or re.search(r"date|tanggal|waktu", cls, re.I):
+            elem_id = attr_map.get("id", "")
+            if tag == "time" or re.search(r"date|tanggal|waktu", f"{cls} {elem_id}", re.I):
+                dt_attr = clean_text(attr_map.get("datetime"))
+                if dt_attr:
+                    self.date_candidates.append(dt_attr)
                 if not is_void:
                     self._date_depth = self._depth
                     self._cur_date_buf = []
@@ -521,7 +587,11 @@ def upsert_batch(engine, sql: str, records: list[dict], chunk_size: int = 500) -
 # ---------------------------------------------------------------------------
 # Logika Scraping OJK In-Memory
 # ---------------------------------------------------------------------------
-def _extract_detail(url_detail: str, session) -> tuple[str, str, str] | None:
+def _extract_detail(
+    url_detail: str,
+    session,
+    kategori: str = "Pengumuman",
+) -> tuple[str, str, str] | None:
     try:
         resp = session.get(url_detail, headers=HEADERS, timeout=20)
         resp.raise_for_status()
@@ -531,18 +601,33 @@ def _extract_detail(url_detail: str, session) -> tuple[str, str, str] | None:
         parser.feed(resp.text)
         parser.close()
 
-        tanggal_rilis = parser.date_candidates[0] if parser.date_candidates else ""
         main_text = " ".join(parser.main_text_parts if parser._found_main else parser.all_text_parts)
+        all_text = " ".join(parser.all_text_parts)
 
-        if not tanggal_rilis:
-            pola_tanggal = (
-                r"\b(\d{1,2}\s+"
-                r"(?:Januari|Februari|Maret|April|Mei|Juni|Juli|Agustus|"
-                r"September|Oktober|November|Desember)\s+\d{4})\b"
-            )
-            match = re.search(pola_tanggal, main_text, re.IGNORECASE)
-            if match:
-                tanggal_rilis = match.group(1)
+        tanggal_rilis = ""
+        if kategori == "Rancangan Regulasi":
+            for cand in parser.date_candidates:
+                if parse_regulasi_satker_date(cand)[1] is not None:
+                    tanggal_rilis = cand
+                    break
+            if not tanggal_rilis and parser.date_candidates:
+                tanggal_rilis = parser.date_candidates[0]
+            if not tanggal_rilis or parse_regulasi_satker_date(tanggal_rilis)[1] is None:
+                found_txt = _find_date_in_text(main_text) or _find_date_in_text(all_text)
+                if found_txt:
+                    tanggal_rilis = found_txt
+        else:
+            for cand in parser.date_candidates:
+                if parse_date_flexible(cand) is not None:
+                    tanggal_rilis = cand
+                    break
+            if not tanggal_rilis:
+                for cand in parser.meta_dates:
+                    if parse_date_flexible(cand) is not None:
+                        tanggal_rilis = cand
+                        break
+            if not tanggal_rilis:
+                tanggal_rilis = _find_date_in_text(main_text) or _find_date_in_text(all_text)
 
         attachments = parser.main_attachments if parser._found_main else parser.all_attachments
         paragraphs = parser.main_paragraphs if parser._found_main else parser.all_paragraphs
@@ -675,7 +760,7 @@ def scrape_ojk_category(
     hasil_final: list[dict] = []
     for idx, item in enumerate(targets_baru, start=1):
         print(f"    ({idx}/{len(targets_baru)}) {item['judul'][:60]}...")
-        detail = _extract_detail(item["link"], session=session)
+        detail = _extract_detail(item["link"], session=session, kategori=kategori)
         if detail is None:
             continue
         tanggal_rilis, isi_teks, link_dokumen = detail
@@ -691,3 +776,52 @@ def scrape_ojk_category(
         time.sleep(delay_seconds)
 
     return hasil_final
+
+
+def backfill_null_dates_pengumuman(
+    engine,
+    delay_seconds: float = 1.5,
+    limit: int = 20,
+) -> list[dict]:
+    """Ambil ulang detail untuk baris ojk_pengumuman yang tanggal_rilis-nya masih NULL."""
+    import requests
+    from sqlalchemy import text
+
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT link_halaman, judul FROM public.ojk_pengumuman "
+                "WHERE tanggal_rilis IS NULL ORDER BY id DESC LIMIT :lim"
+            ),
+            {"lim": limit},
+        ).fetchall()
+
+    if not rows:
+        return []
+
+    print(f"[*] Backfill {len(rows)} baris ojk_pengumuman dengan tanggal_rilis NULL...")
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    hasil: list[dict] = []
+
+    for idx, (link, judul) in enumerate(rows, start=1):
+        print(f"    [Backfill {idx}/{len(rows)}] {str(judul or '')[:60]}...")
+        detail = _extract_detail(link, session=session, kategori="Pengumuman")
+        if detail is None:
+            continue
+        tanggal_rilis, isi_teks, link_dokumen = detail
+        if parse_date_flexible(tanggal_rilis) is not None:
+            hasil.append(
+                {
+                    "tanggal_rilis": tanggal_rilis,
+                    "judul": judul or "",
+                    "link": link,
+                    "isi_teks": isi_teks,
+                    "link_dokumen_lampiran": link_dokumen,
+                }
+            )
+        else:
+            print(f"    [WARN] Tanggal tetap tidak ditemukan di {link}")
+        time.sleep(delay_seconds)
+
+    return hasil
