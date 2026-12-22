@@ -21,6 +21,8 @@ JAKARTA = ZoneInfo("Asia/Jakarta")
 
 BASE_URL = "https://webapi.bps.go.id/v1/api/dataexim"
 HEADERS = {"User-Agent": "Mozilla/5.0"}
+# Jeda antar panggilan API. BPS membatasi jumlah request per menit (HTTP 429 Too Many Requests).
+REQUEST_DELAY_SECONDS = 3
 HS_CODES = [f"{i:02d}" for i in range(1, 100)]
 SOURCES = {1: "EKSPOR", 2: "IMPOR"}
 MONTH_NAMES = {
@@ -122,9 +124,20 @@ def get_neon_engine(max_retries: int = 5):
 # ---------------------------------------------------------------------------
 # Ambil data dari BPS WebAPI
 # ---------------------------------------------------------------------------
-def fetch_exim(sess, api_key: str, source: int, hs_code: str, year: int) -> list[dict]:
+def _retry_wait(response, attempt: int) -> float:
+    """Lama tunggu sebelum mencoba lagi; ikuti header Retry-After bila BPS mengirimkannya."""
+    retry_after = response.headers.get("Retry-After") if response is not None else None
+    if retry_after and str(retry_after).strip().isdigit():
+        return min(float(retry_after), 300.0)
+    if response is not None and response.status_code == 429:
+        return 60.0 * attempt          # 60, 120, 180, ... detik
+    return 5.0 * attempt               # error jaringan / 5xx biasa
+
+
+def fetch_exim(sess, api_key: str, source: int, hs_code: str, year: int, max_attempts: int = 6) -> list[dict]:
     url = f"{BASE_URL}/sumber/{source}/kodehs/{hs_code}/jenishs/1/tahun/{year}/periode/1/key/{api_key}/"
-    for attempt in range(3):
+    for attempt in range(1, max_attempts + 1):
+        response = None
         try:
             response = sess.get(url, timeout=60)
             response.raise_for_status()
@@ -135,11 +148,13 @@ def fetch_exim(sess, api_key: str, source: int, hs_code: str, year: int) -> list
                 return []
             return result.get("data", [])
         except Exception as error:
-            if attempt == 2:
-                # Pesan error requests memuat URL lengkap; sembunyikan API key dari log.
-                message = str(error).replace(api_key, "***")
+            # Pesan error requests memuat URL lengkap; sembunyikan API key dari log.
+            message = str(error).replace(api_key, "***")
+            if attempt == max_attempts:
                 raise RuntimeError(f"Gagal mengambil tahun {year}, HS {hs_code}, sumber {source}: {message}") from None
-            time.sleep(3 * (attempt + 1))
+            wait = _retry_wait(response, attempt)
+            print(f"  Percobaan {attempt}/{max_attempts} gagal ({message[:80]}); tunggu {wait:.0f} detik...")
+            time.sleep(wait)
     return []
 
 
@@ -170,7 +185,7 @@ def collect_year(sess, api_key: str, year: int) -> list[dict]:
             counter += 1
             print(f"[{counter}/{total}] {source_name} HS {hs_code} - {year}")
             records.extend(normalize_records(fetch_exim(sess, api_key, source, hs_code, year), source, hs_code, year))
-            time.sleep(1)  # jeda agar tidak membebani API BPS
+            time.sleep(REQUEST_DELAY_SECONDS)  # jeda agar tidak kena batas request API BPS
     return records
 
 
