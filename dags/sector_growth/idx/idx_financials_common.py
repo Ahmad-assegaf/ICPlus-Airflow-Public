@@ -2,12 +2,17 @@
 
 100% in-memory, tanpa pandas, openpyxl, dan python-dotenv.
 Membaca file .xlsx IDX langsung memakai zipfile + xml.etree.ElementTree bawaan Python.
+Mendukung template XBRL korporasi umum (1xxxxxx), pertambangan/energi (1xxxxxxm),
+serta properti/real estat/konstruksi (2xxxxxx), serta skip tracking per kuartal
+berbasis Airflow Variable agar kuota limit mingguan tidak habis mengulang emiten
+yang memang dilewati (mis. perbankan/asuransi/pembiayaan).
 Menggunakan curl_cffi jika tersedia di Airflow, dengan fallback ke requests.Session.
 """
 
 from __future__ import annotations
 
 import io
+import json
 import posixpath
 import random
 import re
@@ -57,7 +62,37 @@ METRIC_KEYS = [
     "TotalEkuitas_PriorYear",
 ]
 
-PROFIT_LOSS_SHEETS = ["1321000", "1311000", "1322000", "1312000"]
+# Fokus korporasi non-keuangan:
+# - 1xxxxxx : Korporasi Umum (General)
+# - 1xxxxxxm: Pertambangan & Energi (Mining)
+# - 2xxxxxx : Properti, Real Estat & Konstruksi
+# Sektor perbankan/asuransi/pembiayaan sengaja tidak dimasukkan karena struktur DER-nya berbeda.
+GENERAL_INFO_SHEETS = ["1000000", "1000000m"]
+
+BALANCE_SHEET_SHEETS = [
+    "1210000",
+    "1220000",
+    "1210000m",
+    "1220000m",
+    "2210000",
+    "2220000",
+]
+
+# Prioritaskan sheet Laba Rugi standar (13xxxxx), lalu tambang (13xxxxxm) & properti (23xxxxx)
+PROFIT_LOSS_SHEETS = [
+    "1321000",
+    "1311000",
+    "1322000",
+    "1312000",
+    "1321000m",
+    "1311000m",
+    "1322000m",
+    "1312000m",
+    "2321000",
+    "2311000",
+    "2322000",
+    "2312000",
+]
 
 REVENUE_LABELS = [
     "Penjualan dan pendapatan usaha",
@@ -73,6 +108,8 @@ PROFIT_LABELS = [
     "Laba (rugi) periode berjalan",
     "Laba (rugi) tahun berjalan",
 ]
+
+SKIP_VAR_PREFIX = "SECTOR_GROWTH_IDX_SKIPPED"
 
 FALLBACK_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -168,6 +205,83 @@ UPSERT_FINANCIALS_SQL = """
         link_sumber = EXCLUDED.link_sumber,
         created_at = EXCLUDED.created_at
 """
+
+
+# ---------------------------------------------------------------------------
+# Helper Skip Tracking (Airflow Variable per Kuartal)
+# ---------------------------------------------------------------------------
+def skip_variable_key(tahun: int, kuartal: str) -> str:
+    """Nama Airflow Variable penyimpan daftar kode_emiten yang di-skip untuk satu kuartal."""
+    clean_q = re.sub(r"[^A-Za-z0-9]+", "_", str(kuartal).strip().upper()).strip("_")
+    return f"{SKIP_VAR_PREFIX}_{int(tahun)}_{clean_q}"
+
+
+def _get_airflow_variable(key: str) -> str | None:
+    try:
+        from airflow.sdk import Variable
+
+        return Variable.get(key, default=None)
+    except ImportError:
+        pass
+    except Exception as exc:
+        print(f"[WARN] Gagal membaca Airflow Variable '{key}' via airflow.sdk: {exc}")
+        return None
+
+    try:
+        from airflow.models import Variable
+
+        return Variable.get(key, default_var=None)
+    except Exception as exc:
+        print(f"[WARN] Gagal membaca Airflow Variable '{key}': {exc}")
+        return None
+
+
+def _set_airflow_variable(key: str, value: str) -> bool:
+    try:
+        from airflow.sdk import Variable
+
+        Variable.set(key, value)
+        return True
+    except ImportError:
+        pass
+    except Exception as exc:
+        print(f"[WARN] Gagal menyimpan Airflow Variable '{key}' via airflow.sdk: {exc}")
+        return False
+
+    try:
+        from airflow.models import Variable
+
+        Variable.set(key, value)
+        return True
+    except Exception as exc:
+        print(f"[WARN] Gagal menyimpan Airflow Variable '{key}': {exc}")
+        return False
+
+
+def load_skipped_emiten(tahun: int, kuartal: str) -> set[str]:
+    """Muat daftar emiten yang di-skip (template non-korporasi/metrik tidak lengkap) untuk kuartal ini."""
+    key = skip_variable_key(tahun, kuartal)
+    raw = _get_airflow_variable(key)
+    if not raw:
+        return set()
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(parsed, list):
+            return {c for c in (clean_str(x) for x in parsed) if c}
+    except Exception as exc:
+        print(f"[WARN] Isi Airflow Variable '{key}' tidak valid JSON, diabaikan: {exc}")
+    return set()
+
+
+def save_skipped_emiten(tahun: int, kuartal: str, skipped: set[str]) -> bool:
+    """Simpan daftar emiten yang di-skip untuk kuartal ini ke Airflow Variable."""
+    key = skip_variable_key(tahun, kuartal)
+    cleaned = sorted({c for c in (clean_str(x) for x in skipped) if c})
+    payload = json.dumps(cleaned)
+    ok = _set_airflow_variable(key, payload)
+    if ok:
+        print(f"    -> Skip-list tersimpan ke Variable '{key}' ({len(cleaned)} emiten).")
+    return ok
 
 
 # ---------------------------------------------------------------------------
@@ -269,7 +383,7 @@ def _col_ref_to_idx(ref: str) -> int | None:
 
 
 def _read_idx_xlsx_sheets(content: bytes) -> tuple[list[str], dict[str, list[dict[int, str]]]]:
-    """Baca hanya sheet 1000000, 1210000, dan sheet Laba Rugi (awalan '13') dari .xlsx."""
+    """Baca hanya sheet Profil (1000000/1000000m), Neraca (12xxxxx/22xxxxx), dan Laba Rugi (13xxxxx/23xxxxx)."""
     with zipfile.ZipFile(io.BytesIO(content)) as zf:
         name_map = {n.lower(): n for n in zf.namelist()}
 
@@ -313,7 +427,9 @@ def _read_idx_xlsx_sheets(content: bytes) -> tuple[list[str], dict[str, list[dic
                 if actual:
                     sheet_paths[name] = actual
 
-        if "1000000" not in sheet_paths or "1210000" not in sheet_paths:
+        has_general = any(s in sheet_paths for s in GENERAL_INFO_SHEETS)
+        has_balance = any(s in sheet_paths for s in BALANCE_SHEET_SHEETS)
+        if not (has_general and has_balance):
             return sheet_names, {}
 
         shared_strings: list[str] = []
@@ -330,9 +446,10 @@ def _read_idx_xlsx_sheets(content: bytes) -> tuple[list[str], dict[str, list[dic
                 ]
                 shared_strings.append("".join(parts))
 
+        needed_set = set(GENERAL_INFO_SHEETS) | set(BALANCE_SHEET_SHEETS) | set(PROFIT_LOSS_SHEETS)
         needed_sheets = [
             s for s in sheet_names
-            if s in ("1000000", "1210000") or s in PROFIT_LOSS_SHEETS or s.startswith("13")
+            if s in needed_set or s.startswith(("13", "23"))
         ]
 
         parsed_sheets: dict[str, list[dict[int, str]]] = {}
@@ -405,13 +522,41 @@ def _extract_row_pair(rows: list[dict[int, str]], labels: list[str]) -> tuple[fl
     return None, None
 
 
+def _extract_balance_sheet(
+    parsed_sheets: dict[str, list[dict[int, str]]],
+) -> dict[str, float] | None:
+    """Ekstrak 8 metrik Neraca dari sheet 12xxxxx (Umum/Tambang) atau 22xxxxx (Properti/Konstruksi)."""
+    candidate_sheets = [s for s in BALANCE_SHEET_SHEETS if s in parsed_sheets]
+    for sheet in candidate_sheets:
+        rows_neraca = parsed_sheets[sheet]
+        kas_cur, kas_pri = _extract_row_pair(rows_neraca, ["Kas dan setara kas"])
+        aset_cur, aset_pri = _extract_row_pair(rows_neraca, ["Jumlah aset", "Total aset"])
+        liab_cur, liab_pri = _extract_row_pair(rows_neraca, ["Jumlah liabilitas", "Total liabilitas"])
+        ekui_cur, ekui_pri = _extract_row_pair(rows_neraca, ["Jumlah ekuitas", "Total ekuitas"])
+
+        raw_metrics = {
+            "Kas_CurrentYear": kas_cur,
+            "Kas_PriorYear": kas_pri,
+            "TotalAset_CurrentYear": aset_cur,
+            "TotalAset_PriorYear": aset_pri,
+            "TotalLiabilitas_CurrentYear": liab_cur,
+            "TotalLiabilitas_PriorYear": liab_pri,
+            "TotalEkuitas_CurrentYear": ekui_cur,
+            "TotalEkuitas_PriorYear": ekui_pri,
+        }
+        if all(raw_metrics[k] is not None for k in METRIC_KEYS):
+            return raw_metrics
+    return None
+
+
 def _extract_profit_loss(
     sheet_names: list[str],
     parsed_sheets: dict[str, list[dict[int, str]]],
 ) -> tuple[float | None, float | None, float | None, float | None]:
+    """Ekstrak Revenue & Profit (current & prior) dari sheet Laba Rugi (13xxxxx, 13xxxxxm, 23xxxxx)."""
     candidate_sheets = [s for s in PROFIT_LOSS_SHEETS if s in parsed_sheets]
     for s in sheet_names:
-        if s.startswith("13") and s in parsed_sheets and s not in candidate_sheets:
+        if s.startswith(("13", "23")) and s in parsed_sheets and s not in candidate_sheets:
             candidate_sheets.append(s)
 
     for sheet in candidate_sheets:
@@ -431,29 +576,26 @@ def parse_and_normalize_excel(
     kuartal: str,
     url_excel: str,
 ) -> dict | None:
-    """Ekstrak sheet 1000000, 1210000, & Laba Rugi (1321000+) lalu normalisasi satuan."""
+    """Ekstrak profil, Neraca & Laba Rugi (Umum/Tambang/Properti) lalu normalisasi satuan."""
     if len(content) < 4 or b"PK" not in content[:4]:
         return None
 
     sheet_names, parsed_sheets = _read_idx_xlsx_sheets(content)
-    if "1000000" not in parsed_sheets or "1210000" not in parsed_sheets:
+    umum_sheet = next((s for s in GENERAL_INFO_SHEETS if s in parsed_sheets), None)
+    if umum_sheet is None:
         return None
 
-    rows_umum = parsed_sheets["1000000"]
-    rows_neraca = parsed_sheets["1210000"]
+    raw_metrics = _extract_balance_sheet(parsed_sheets)
+    if raw_metrics is None:
+        return None
+
+    rows_umum = parsed_sheets[umum_sheet]
 
     def get_umum(label: str) -> str | None:
         for row in rows_umum:
             if clean_str(row.get(0)) == label:
                 return clean_str(row.get(1))
         return None
-
-    def get_neraca(labels: list[str]) -> tuple[float | None, float | None]:
-        label_set = set(labels)
-        for row in rows_neraca:
-            if clean_str(row.get(0)) in label_set:
-                return to_float(row.get(1)), to_float(row.get(2))
-        return None, None
 
     pembulatan = None
     for row in rows_umum:
@@ -462,25 +604,6 @@ def parse_and_normalize_excel(
             pembulatan = clean_str(row.get(1))
             break
     pengali = MULTIPLIER.get(pembulatan or "", 1)
-
-    kas_cur, kas_pri = get_neraca(["Kas dan setara kas"])
-    aset_cur, aset_pri = get_neraca(["Jumlah aset", "Total aset"])
-    liab_cur, liab_pri = get_neraca(["Jumlah liabilitas", "Total liabilitas"])
-    ekui_cur, ekui_pri = get_neraca(["Jumlah ekuitas", "Total ekuitas"])
-
-    raw_metrics = {
-        "Kas_CurrentYear": kas_cur,
-        "Kas_PriorYear": kas_pri,
-        "TotalAset_CurrentYear": aset_cur,
-        "TotalAset_PriorYear": aset_pri,
-        "TotalLiabilitas_CurrentYear": liab_cur,
-        "TotalLiabilitas_PriorYear": liab_pri,
-        "TotalEkuitas_CurrentYear": ekui_cur,
-        "TotalEkuitas_PriorYear": ekui_pri,
-    }
-
-    if any(raw_metrics[k] is None for k in METRIC_KEYS):
-        return None
 
     normalized_metrics = {k: v * pengali for k, v in raw_metrics.items()}
     rev_cur, rev_pri, prof_cur, prof_pri = _extract_profit_loss(sheet_names, parsed_sheets)
@@ -628,13 +751,27 @@ def scrape_idx_financials(
     year: int,
     periode: str,
     existing_emiten: set[str] | None = None,
+    skipped_emiten: set[str] | None = None,
     limit: int | None = 150,
     batch_size: int = 25,
     on_batch: Callable[[list[dict]], None] | None = None,
+    on_skip_batch: Callable[[list[str]], None] | None = None,
     prebuilt_links: list[dict] | None = None,
 ) -> list[dict]:
+    """Menarik dan mem-parsing laporan keuangan IDX secara in-memory.
+
+    Emiten yang gagal diunduh (mis. 403/timeout) TIDAK dimasukkan ke on_skip_batch
+    agar tetap dicoba ulang pada run berikutnya. Hanya emiten yang file .xlsx-nya
+    berhasil diunduh namun template/metriknya tidak termasuk cakupan korporasi
+    non-keuangan yang dilaporkan melalui on_skip_batch.
+    """
     existing_emiten = existing_emiten or set()
+    skipped_emiten = skipped_emiten or set()
     session, using_cffi = _create_warm_session()
+
+    all_records: list[dict] = []
+    batch_buffer: list[dict] = []
+    skip_buffer: list[str] = []
 
     try:
         if prebuilt_links is not None:
@@ -648,17 +785,21 @@ def scrape_idx_financials(
                 using_cffi=using_cffi,
             )
 
-        pending = [row for row in all_links if row["KodeEmiten"] not in existing_emiten]
+        excluded = existing_emiten | skipped_emiten
+        pending = [row for row in all_links if row["KodeEmiten"] not in excluded]
+        already_in_db = sum(1 for row in all_links if row["KodeEmiten"] in existing_emiten)
+        already_skipped = sum(
+            1
+            for row in all_links
+            if row["KodeEmiten"] not in existing_emiten and row["KodeEmiten"] in skipped_emiten
+        )
         print(
             f"[*] Target pending: {len(pending)} emiten "
-            f"({len(all_links) - len(pending)} dilewati karena sudah ada di DB)."
+            f"({already_in_db} sudah ada di DB, {already_skipped} di skip-list kuartal ini)."
         )
         if limit is not None and limit > 0:
             pending = pending[:limit]
             print(f"[*] Batas per run aktif: memproses maksimal {len(pending)} emiten.")
-
-        all_records: list[dict] = []
-        batch_buffer: list[dict] = []
 
         for idx, row in enumerate(pending, start=1):
             kode = row["KodeEmiten"]
@@ -687,7 +828,7 @@ def scrape_idx_financials(
                     print(f"    [WARN] {kode} gagal koneksi: {exc}")
 
             if not content:
-                print(f"    [SKIP] {kode} gagal diunduh.")
+                print(f"    [RETRY NEXT RUN] {kode} gagal diunduh (tidak masuk skip-list).")
                 continue
 
             try:
@@ -699,7 +840,11 @@ def scrape_idx_financials(
                     url_excel=url_excel,
                 )
                 if parsed is None:
-                    print(f"    [SKIP] {kode} sheet/metrik tidak lengkap.")
+                    print(f"    [SKIP] {kode} template non-korporasi atau metrik Neraca tidak lengkap.")
+                    skip_buffer.append(kode)
+                    if on_skip_batch and len(skip_buffer) >= batch_size:
+                        on_skip_batch(list(skip_buffer))
+                        skip_buffer.clear()
                     continue
 
                 all_records.append(parsed)
@@ -715,9 +860,16 @@ def scrape_idx_financials(
 
         if on_batch and batch_buffer:
             on_batch(batch_buffer)
+            batch_buffer = []
 
         return all_records
     finally:
+        if on_skip_batch and skip_buffer:
+            try:
+                on_skip_batch(list(skip_buffer))
+            except Exception as exc:
+                print(f"[WARN] Gagal flush sisa skip_buffer: {exc}")
+            skip_buffer.clear()
         try:
             session.close()
         except Exception:
